@@ -30,6 +30,7 @@ mod duckdb;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
+pub(crate) mod cloudsql;
 mod include;
 pub(crate) mod k8s;
 mod mongo;
@@ -52,9 +53,11 @@ mod sqlite;
 mod ssh;
 pub(crate) mod ssm;
 mod tunnel;
+pub use cloudsql::{CloudSqlIp, CloudSqlTunnel};
 pub use k8s::{K8sResourceKind, K8sTunnel};
 pub use ssm::helper as ssm_helper;
 pub use ssm::{ConnectAttempt, ConnectGuard, SsmTunnel};
+pub(crate) use tunnel::ONE_WAY_IN;
 mod target;
 mod turso;
 mod xlsx;
@@ -1523,6 +1526,7 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         ssm: None,
         proxy: None,
         kubernetes: None,
+        cloud_sql: None,
         ssh: None,
         schema: None,
         time_zone: None,
@@ -1636,6 +1640,7 @@ pub struct ServerConfig {
     pub ssm: Option<SsmTunnel>,
     pub proxy: Option<proxy::Proxy>,
     pub kubernetes: Option<K8sTunnel>,
+    pub cloud_sql: Option<CloudSqlTunnel>,
     /// The schema unqualified names resolve in first, where
     /// [`Target::picks_schema`]. None leaves the server's
     /// `search_path` alone.
@@ -1689,6 +1694,7 @@ impl ServerConfig {
             || self.ssm.is_some()
             || self.proxy.is_some()
             || self.kubernetes.is_some()
+            || self.cloud_sql.is_some()
     }
 
     /// What a refusal calls the way in, where [`Self::has_tunnel`].
@@ -1697,6 +1703,8 @@ impl ServerConfig {
             "a proxy"
         } else if self.kubernetes.is_some() {
             "a Kubernetes port forward"
+        } else if self.cloud_sql.is_some() {
+            "the Cloud SQL proxy"
         } else if self.ssm.is_some() {
             "an SSM tunnel"
         } else {
@@ -1707,6 +1715,9 @@ impl ServerConfig {
     pub fn endpoint(&self) -> String {
         if let Some(kubernetes) = &self.kubernetes {
             return kubernetes.endpoint();
+        }
+        if let Some(cloud_sql) = &self.cloud_sql {
+            return cloud_sql.endpoint();
         }
         match self.port {
             Some(port) => format!("{}:{port}", self.host),
@@ -1953,6 +1964,13 @@ impl ConnectionConfig {
         match self {
             Self::External(external) => external.kubernetes.as_ref(),
             _ => self.server()?.kubernetes.as_ref(),
+        }
+    }
+
+    pub fn cloud_sql(&self) -> Option<&CloudSqlTunnel> {
+        match self {
+            Self::External(_) => None,
+            _ => self.server()?.cloud_sql.as_ref(),
         }
     }
 
@@ -2349,6 +2367,8 @@ impl ConnectionConfig {
                     k8s.remote_port
                 )
             }),
+            self.cloud_sql()
+                .map(|cloud_sql| format!("cloud sql {}", cloud_sql.instance.trim())),
         ];
         let place: Vec<String> = match self {
             Self::Postgres(PostgresConfig { server, service }) => vec![
@@ -2577,6 +2597,7 @@ impl Connection {
             config.ssm(),
             config.proxy(),
             config.kubernetes(),
+            config.cloud_sql(),
         )?;
         match config {
             ConnectionConfig::Postgres(postgres) => postgres
