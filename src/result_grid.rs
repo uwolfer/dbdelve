@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::{
     InteractiveElementExt,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     table::TableEvent,
     table::{Column, TableDelegate, TableState},
@@ -19,6 +19,7 @@ use gpui_component::{
 
 use crate::{
     ShowReferences, Workspace,
+    choices::{Choice, Choices},
     db::{self, EditTarget, QueryResult},
     export::{self, ExportFormat, FixedCopy},
     icons::icon,
@@ -502,6 +503,10 @@ pub struct ResultGrid {
     /// of a query result.
     not_nullable: Vec<usize>,
     has_default: Vec<usize>,
+    /// The values each enum column takes, by index into `columns`, for the
+    /// list an input on one of its cells offers. Filled from a relation's
+    /// structure like the lists above, so a query result offers none.
+    choices: Vec<(usize, Vec<SharedString>)>,
     /// The rows the user added in a Draft view, in the order they were added,
     /// after every fetched row: the display index of `added[i]` is
     /// `fetched_rows() + i`. Kept apart from `pending` because a `(row, col)`
@@ -691,6 +696,8 @@ struct Editing {
 struct OpenInput {
     input: Entity<InputState>,
     seed: SharedString,
+    /// The values offered under the input, where the column has any.
+    choices: Option<Choices>,
 }
 
 /// One row's worth of pending edits, resolved to real column names and ready
@@ -801,6 +808,7 @@ impl ResultGrid {
             unconfirmed: false,
             foreign_keys: Vec::new(),
             not_nullable: Vec::new(),
+            choices: Vec::new(),
             has_default: Vec::new(),
             added: Vec::new(),
             marked: std::collections::BTreeSet::new(),
@@ -2104,6 +2112,37 @@ impl ResultGrid {
     /// not among them, so the user can type that one.
     pub fn mark_generated(&mut self, generated: &[String]) {
         self.generated = self.columns_named(generated);
+    }
+
+    /// Tell the grid the values each enum column takes, by name for the
+    /// reason `mark_columns` is.
+    pub fn mark_choices(&mut self, choices: &[(String, Vec<String>)]) {
+        self.choices = self
+            .result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| {
+                let (_, values) = choices.iter().find(|(name, _)| *name == column.name)?;
+                Some((
+                    index,
+                    values.iter().cloned().map(SharedString::from).collect(),
+                ))
+            })
+            .collect();
+    }
+
+    /// The list an input on a cell of `col` offers, opened on `seed`: the
+    /// column's values, and `NULL` and `DEFAULT` where the cell's own menu
+    /// offers them. `None` for a column that is no enum.
+    pub fn choices_for(&self, col: usize, seed: SharedString) -> Option<Choices> {
+        let (_, values) = self.choices.iter().find(|(index, _)| *index == col)?;
+        Choices::new(
+            values,
+            self.offers_null(col),
+            self.offers_default(col),
+            seed,
+        )
     }
 
     fn columns_named(&self, names: &[String]) -> Vec<usize> {
@@ -4591,7 +4630,7 @@ impl ResultGrid {
         row: usize,
         col: usize,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<TableState<Self>>,
     ) -> Option<Entity<InputState>> {
         let editing = self.editing.as_ref()?;
         if (editing.row, editing.col) != (row, col) {
@@ -4612,9 +4651,17 @@ impl ResultGrid {
         // which starts the caret blinking, is only activated once this frame's
         // effects flush, after the focus event it would have caught has fired.
         input.update(cx, |input, cx| input.focus(window, cx));
+        let choices = self.choices_for(col, seed.clone());
+        // The list narrows as the text changes, and the text is the input's,
+        // whose own redraw does not reach the cell the list hangs from.
+        if choices.is_some() {
+            cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
+        }
         self.editing.as_mut()?.input = Some(OpenInput {
             input: input.clone(),
             seed,
+            choices,
         });
         Some(input)
     }
@@ -4655,6 +4702,15 @@ impl ResultGrid {
             return true;
         }
         self.set_pending(row, col, NewValue::Value(text))
+    }
+
+    /// The open input's list, narrowed to what it holds now. `None` where the
+    /// column offers no list, or nothing in it matches.
+    fn open_choices(&mut self, cx: &App) -> Option<&mut Choices> {
+        let open = self.editing.as_mut()?.input.as_mut()?;
+        let choices = open.choices.as_mut()?;
+        choices.narrow(&open.input.read(cx).value());
+        choices.is_shown().then_some(choices)
     }
 }
 
@@ -4711,6 +4767,88 @@ pub(crate) fn commit_from_input(
     }
     table.focus_handle(cx).focus(window, cx);
     true
+}
+
+/// Put the highlighted value of the open input's list into the input, where
+/// a value is highlighted, and hand back what was: a keyword is the caller's
+/// to stage.
+fn take_highlight(
+    table: &mut TableState<ResultGrid>,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) -> Option<Choice> {
+    let picked = table.delegate_mut().open_choices(cx)?.picked().cloned()?;
+    if let Choice::Value(value) = &picked
+        && let Some(open) = table
+            .delegate()
+            .editing
+            .as_ref()
+            .and_then(|editing| editing.input.clone())
+    {
+        open.input
+            .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+    }
+    Some(picked)
+}
+
+/// Stage `NULL` or `DEFAULT` picked from a list the way their own actions
+/// do, through the workspace's gates; the input closes as they land.
+fn stage_keyword(keyword: Choice, window: &mut Window, cx: &mut Context<TableState<ResultGrid>>) {
+    cx.stop_propagation();
+    match keyword {
+        Choice::Null => window.dispatch_action(Box::new(crate::actions::SetNull), cx),
+        Choice::Default => window.dispatch_action(Box::new(crate::actions::SetDefault), cx),
+        Choice::Value(_) => {}
+    }
+}
+
+/// Close the open input on what its list has highlighted, or on its text when
+/// nothing is: a value goes into the input and is committed from there, by
+/// the rule typing follows.
+fn pick_choice(
+    table: &mut TableState<ResultGrid>,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) {
+    match take_highlight(table, window, cx) {
+        Some(keyword @ (Choice::Null | Choice::Default)) => stage_keyword(keyword, window, cx),
+        _ => {
+            commit_from_input(table, window, cx);
+        }
+    }
+}
+
+/// `tab` and `shift-tab` on an open input: the highlighted value goes into
+/// it first, so the step commits that. A highlighted `NULL` or `DEFAULT` is
+/// staged where it is and the edit does not move on, since its action closes
+/// the input only after this keystroke is done.
+fn tab_from_input(
+    table: &mut TableState<ResultGrid>,
+    step: Step,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) {
+    match take_highlight(table, window, cx) {
+        Some(keyword @ (Choice::Null | Choice::Default)) => stage_keyword(keyword, window, cx),
+        _ => commit_and_step(table, step, window, cx),
+    }
+}
+
+/// `up` and `down` on an open input: along its list while one shows, and
+/// otherwise a commit and a step to the next row.
+fn step_or_highlight(
+    table: &mut TableState<ResultGrid>,
+    by: isize,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) {
+    if let Some(choices) = table.delegate_mut().open_choices(cx) {
+        choices.step(by);
+        cx.stop_propagation();
+        cx.notify();
+        return;
+    }
+    commit_and_step(table, Step::Rows(by), window, cx);
 }
 
 /// Commit, then carry the edit one cell along, the way a spreadsheet does:
@@ -5857,7 +5995,28 @@ impl ResultGrid {
             );
 
         if let Some(input) = self.editing_input(row_ix, col_ix, window, cx) {
+            let list = self.open_choices(cx).map(|choices| {
+                let pick = cx.listener(|table, nth: &usize, window, cx| {
+                    if let Some(choices) = table.delegate_mut().open_choices(cx) {
+                        choices.highlight(*nth);
+                    }
+                    pick_choice(table, window, cx);
+                });
+                div()
+                    .absolute()
+                    .top_full()
+                    .left_0()
+                    .child(crate::choices::list(
+                        choices,
+                        px(layout::grid(crate::choices::MIN_WIDTH)),
+                        layout::grid(layout::TEXT_MD),
+                        theme(cx),
+                        pick,
+                    ))
+            });
             return base
+                .relative()
+                .children(list)
                 .bg(edited_bg)
                 .gap(px(layout::SPACE_SM))
                 .child(
@@ -5886,7 +6045,7 @@ impl ResultGrid {
                 // clears the selection the edit was opened from.
                 .on_action(cx.listener(
                     move |table, _: &gpui_component::input::Enter, window, cx| {
-                        commit_from_input(table, window, cx);
+                        pick_choice(table, window, cx);
                     },
                 ))
                 .on_action(cx.listener(
@@ -5908,12 +6067,12 @@ impl ResultGrid {
                 // reach a listener below it.
                 .capture_action(cx.listener(
                     |table, _: &gpui_component::input::MoveUp, window, cx| {
-                        commit_and_step(table, Step::Rows(-1), window, cx)
+                        step_or_highlight(table, -1, window, cx)
                     },
                 ))
                 .capture_action(cx.listener(
                     |table, _: &gpui_component::input::MoveDown, window, cx| {
-                        commit_and_step(table, Step::Rows(1), window, cx)
+                        step_or_highlight(table, 1, window, cx)
                     },
                 ))
                 // `tab` reaches here the same way (the input is single-line, so
@@ -5921,12 +6080,12 @@ impl ResultGrid {
                 // the table's: keep the value, then move along the row.
                 .on_action(cx.listener(
                     |table, _: &gpui_component::input::IndentInline, window, cx| {
-                        commit_and_step(table, Step::Cols(1), window, cx)
+                        tab_from_input(table, Step::Cols(1), window, cx)
                     },
                 ))
                 .on_action(cx.listener(
                     |table, _: &gpui_component::input::OutdentInline, window, cx| {
-                        commit_and_step(table, Step::Cols(-1), window, cx)
+                        tab_from_input(table, Step::Cols(-1), window, cx)
                     },
                 ));
         }

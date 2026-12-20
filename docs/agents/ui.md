@@ -125,6 +125,26 @@ sizes step return before sending `sizes()`, and turning it on again reads every
 connected profile and loaded database (`sidebar::shown_size` decides the slot;
 the agent's own catalog read is not part of it). A relation category header (Tables, Partitioned Tables, Materialized Views) shows the total of its direct rows' known sizes; it follows the filter, is computed in the model (`total_size` in `explorer.rs`) and is hidden by the same `shown_size` gate.
 
+### A column's values under an input
+
+An enum column's values are offered under every input that edits one: the
+grid's cell, the row panel's field and the New row form's (`choices.rs`, one
+list behind all three, so they cannot disagree about what is offered or what
+Enter takes). The input stays the value and the list only helps fill it in:
+typing narrows it through the one fuzzy matcher, `up` and `down` move along it
+while it shows, and Enter (or Tab in the grid) takes the highlighted entry. With
+nothing highlighted the typed text is written, so a value the list does not
+know still goes to the server, which decides. `NULL` and `DEFAULT` come last,
+only where the cell's own menu offers them, and stage the way their actions and
+chips do, through the same gates. It is our own card rather than the library's
+`Combobox` or `Select`, whose open state is private: a cell's input opens by
+key, and nothing outside those widgets can open their list. The form and the
+panel read which field has the keyboard once a frame, as `typing`, rather than
+from the input's focus events, which a window the system has not made active
+(a test's, or one under a bare X server) never raises. A future editor for
+another type (a date picker) would sit in the same place, keyed off the column
+the same way.
+
 ## The Users and roles tab
 
 `users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.

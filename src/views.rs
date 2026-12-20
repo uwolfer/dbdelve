@@ -198,6 +198,10 @@ pub struct RowInput {
     /// seed is decoded again only when it changes, and a draft typed in one
     /// form is never read in another.
     pub binary: Option<(Option<result_grid::BinaryForm>, Option<NewValue>, u64)>,
+    /// The values offered under the input, where the column has any, and
+    /// whether a pick or Escape put the list away until the text changes.
+    pub choices: Option<crate::choices::Choices>,
+    pub closed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1484,15 +1488,24 @@ fn render_new_row_panel(
                         .gap(px(layout::SPACE_SM))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .flex_shrink_0()
+                                .max_w(gpui::relative(0.5))
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .child(field.column.clone()),
                         )
+                        // Takes what the name leaves and is cut short in it:
+                        // an enum's type spells out every value, which the
+                        // field's list already offers.
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
                                 .text_size(px(layout::chrome(layout::TEXT_XS)))
                                 .text_color(t.text_faint)
                                 .child(field.data_type.clone()),
@@ -1527,7 +1540,68 @@ fn render_new_row_panel(
                                 )),
                         ),
                 )
-                .child(Input::new(&field.input).small())
+                .child(
+                    div()
+                        .relative()
+                        .child(Input::new(&field.input).small())
+                        .children(
+                            field
+                                .choices
+                                .as_ref()
+                                .filter(|choices| {
+                                    form.typing == Some(index)
+                                        && !field.closed
+                                        && choices.is_shown()
+                                })
+                                .map(|choices| {
+                                    let pick =
+                                        cx.listener(move |workspace, nth: &usize, window, cx| {
+                                            workspace.pick_insert_choice(
+                                                index,
+                                                Some(*nth),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    div().absolute().top_full().left_0().right_0().child(
+                                        crate::choices::list(
+                                            choices,
+                                            px(layout::chrome(crate::choices::MIN_WIDTH)),
+                                            layout::chrome(layout::TEXT_SM),
+                                            &t,
+                                            pick,
+                                        ),
+                                    )
+                                }),
+                        )
+                        // Captured: a single-line input swallows `up` and
+                        // `down`, and Enter would otherwise be its own.
+                        .capture_action(cx.listener(move |workspace, _: &input::MoveUp, _, cx| {
+                            if workspace.step_insert_choice(index, -1, cx) {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .capture_action(cx.listener(
+                            move |workspace, _: &input::MoveDown, _, cx| {
+                                if workspace.step_insert_choice(index, 1, cx) {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .capture_action(cx.listener(
+                            move |workspace, _: &input::Enter, window, cx| {
+                                if workspace.pick_insert_choice(index, None, window, cx) {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .capture_action(cx.listener(move |workspace, _: &input::Escape, _, cx| {
+                            if workspace.shown_insert_choices(index).is_some() {
+                                workspace.close_insert_choices(index, cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                )
                 .into_any_element()
         })
         .collect();
@@ -3266,10 +3340,68 @@ fn render_row_inspector(
                                         (scope.to_string(), scope.to_string());
                                     // Lines as typed, not as wrapped: a long
                                     // value on one line steps off at once.
+                                    let list = inputs
+                                        .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
+                                        .filter(|field| {
+                                            !field.closed && row_panel.typing == Some(col_ix)
+                                        })
+                                        .and_then(|field| field.choices.as_ref())
+                                        .filter(|choices| choices.is_shown())
+                                        .map(|choices| {
+                                            let pick = cx.listener(
+                                                move |workspace, nth: &usize, window, cx| {
+                                                    workspace.pick_row_choice(
+                                                        row_ix,
+                                                        col_ix,
+                                                        Some(*nth),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            );
+                                            div().absolute().top_full().left_0().right_0().child(
+                                                crate::choices::list(
+                                                    choices,
+                                                    px(layout::grid(crate::choices::MIN_WIDTH)),
+                                                    layout::grid(layout::TEXT_SM),
+                                                    &t,
+                                                    pick,
+                                                ),
+                                            )
+                                        });
                                     row.child(
                                         div()
+                                            .relative()
+                                            .children(list)
+                                            // Ahead of the field's own keys
+                                            // while its list shows: Enter
+                                            // takes the highlighted value.
+                                            .capture_action(cx.listener(
+                                                move |workspace, _: &input::Enter, window, cx| {
+                                                    if workspace.pick_row_choice(
+                                                        row_ix, col_ix, None, window, cx,
+                                                    ) {
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
+                                            .capture_action(cx.listener(
+                                                move |workspace, _: &input::Escape, _, cx| {
+                                                    if workspace
+                                                        .shown_row_choices(col_ix)
+                                                        .is_some()
+                                                    {
+                                                        workspace.close_row_choices(col_ix, cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
                                             .capture_action(cx.listener(
                                                 move |workspace, _: &input::MoveUp, window, cx| {
+                                                    if workspace.step_row_choice(col_ix, -1, cx) {
+                                                        cx.stop_propagation();
+                                                        return;
+                                                    }
                                                     if up_input.read(cx).cursor_position().line == 0
                                                     {
                                                         workspace.step_row_input(
@@ -3284,6 +3416,10 @@ fn render_row_inspector(
                                             ))
                                             .capture_action(cx.listener(
                                                 move |workspace, _: &input::MoveDown, window, cx| {
+                                                    if workspace.step_row_choice(col_ix, 1, cx) {
+                                                        cx.stop_propagation();
+                                                        return;
+                                                    }
                                                     let state = down_input.read(cx);
                                                     if state.cursor_position().line as usize + 1
                                                         >= state.text().lines_len()

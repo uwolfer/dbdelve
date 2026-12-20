@@ -621,6 +621,7 @@ impl Workspace {
                             .input
                             .update(cx, |input, cx| input.set_value(seed.clone(), window, cx));
                     }
+                    field.choices = results.read(cx).delegate().choices_for(col, seed.clone());
                     field.seed = seed;
                     field.binary = binary;
                 }
@@ -641,10 +642,13 @@ impl Workspace {
                         }
                     })
                     .detach();
+                    let choices = results.read(cx).delegate().choices_for(col, seed.clone());
                     *slot = Some(views::RowInput {
                         input,
                         seed,
                         binary,
+                        choices,
+                        closed: false,
                     });
                 }
             }
@@ -654,6 +658,17 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|field| field.input.focus_handle(cx).is_focused(window))
         });
+        // The list under the field being typed in follows its text, and text
+        // typed since a pick or Escape brings it back.
+        if let Some(field) = self
+            .row_panel
+            .typing
+            .and_then(|col| inputs.fields.get_mut(col)?.as_mut())
+            && let Some(choices) = &mut field.choices
+            && choices.narrow(&field.input.read(cx).value())
+        {
+            field.closed = false;
+        }
         if std::mem::take(&mut self.row_panel.focus_input) {
             let active = results
                 .read(cx)

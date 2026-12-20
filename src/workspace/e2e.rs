@@ -49233,3 +49233,158 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+/// An enum cell's input offers the column's values: `down` moves along them
+/// from the value the cell holds, typing narrows them to the best match, and
+/// Enter takes what is highlighted. Text nothing matches is written as typed,
+/// for the server to decide on, and `NULL` is among the entries where the
+/// column takes it.
+#[gpui::test]
+fn an_enum_cells_input_offers_its_values_and_enter_takes_the_highlighted_one(
+    cx: &mut TestAppContext,
+) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood mood); \
+             INSERT INTO feelings VALUES (1, 'ok');",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        let staged = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |grid, _| grid.delegate().pending_value(0, 1).cloned())
+        };
+        let edit = |cx: &mut VisualTestContext| {
+            focus_grid(&grid, cx);
+            ring_on(&grid, cx, 0, 1);
+            cx.dispatch_action(crate::actions::EditCell);
+            settle(cx);
+        };
+
+        edit(cx);
+        cx.simulate_keystrokes("down");
+        press(cx, "enter");
+        assert_eq!(staged(cx), Some(NewValue::Value("happy".into())));
+
+        edit(cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("sa");
+        press(cx, "enter");
+        assert_eq!(staged(cx), Some(NewValue::Value("sad".into())));
+
+        edit(cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("meh");
+        press(cx, "enter");
+        assert_eq!(staged(cx), Some(NewValue::Value("meh".into())));
+
+        edit(cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("nul");
+        press(cx, "enter");
+        assert_eq!(staged(cx), Some(NewValue::Null));
+        quit(workspace, cx);
+    });
+}
+
+/// The New row form offers an enum column's values under its field the way a
+/// cell's input does: typing narrows them, Enter puts the highlighted one in
+/// the field, and `NULL` there is the chip's.
+#[gpui::test]
+fn an_enum_field_of_the_new_row_form_offers_its_values(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood mood); \
+             INSERT INTO feelings VALUES (1, 'ok');",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        open_own_table(&workspace, cx, "feelings");
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        let field = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let form = workspace.profile().unwrap().session.insert_form.as_ref();
+                let field = &form.expect("the form is open").fields[1];
+                (
+                    field.input.read(cx).value().to_string(),
+                    field.nulled,
+                    form.unwrap().typing == Some(1) && !field.closed,
+                )
+            })
+        };
+        let input = workspace.read_with(cx, |workspace, _| {
+            let form = workspace.profile().unwrap().session.insert_form.as_ref();
+            form.unwrap().fields[1].input.clone()
+        });
+        cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        settle(cx);
+        assert_eq!(field(&workspace, cx), (String::new(), false, true));
+
+        cx.simulate_input("ha");
+        settle(cx);
+        assert_eq!(field(&workspace, cx), ("ha".into(), false, true));
+        press(cx, "enter");
+        assert_eq!(field(&workspace, cx), ("happy".into(), false, false));
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("nul");
+        settle(cx);
+        press(cx, "enter");
+        assert_eq!(field(&workspace, cx), (String::new(), true, false));
+        quit(workspace, cx);
+    });
+}
+
+/// The row panel's field on an enum column offers its values as the cell's
+/// input does, and Enter stages the highlighted one.
+#[gpui::test]
+fn an_enum_field_of_the_row_panel_offers_its_values(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "mode = \"read-write\"",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood mood); \
+             INSERT INTO feelings VALUES (1, 'ok');",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let grid = relation_grid(&workspace, cx, id);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let input = workspace.read_with(cx, |workspace, _| {
+            let inputs = workspace.row_panel.inputs.as_ref().expect("Edit mode");
+            inputs.fields[1]
+                .as_ref()
+                .expect("an input on the enum")
+                .input
+                .clone()
+        });
+        cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        settle(cx);
+
+        cx.simulate_keystrokes("down");
+        press(cx, "enter");
+        assert_eq!(
+            grid.read_with(cx, |grid, _| grid.delegate().pending_value(0, 1).cloned()),
+            Some(NewValue::Value("happy".into()))
+        );
+        quit(workspace, cx);
+    });
+}
