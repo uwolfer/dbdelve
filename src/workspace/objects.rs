@@ -1754,6 +1754,28 @@ impl Workspace {
             grid.mark_choices(&choices);
             cx.notify();
         });
+        // A column's bar built before the structure landed, restored with the
+        // tab, learns its column's values here.
+        let bars: Vec<_> = self
+            .filter_rows_mut(id)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| !row.raw)
+                    .filter_map(|row| Some((row.value.clone(), row.operator, row.column.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (input, operator, column) in bars {
+            let values = choices
+                .iter()
+                .find(|(name, _)| *name == column)
+                .map(|(_, values)| values.as_slice())
+                .unwrap_or_default();
+            input.update(cx, |input, _| {
+                input.lsp_mut().completion_provider =
+                    crate::filter::value_completions(operator, values);
+            });
+        }
     }
 
     /// Open the row the active cell references (spec §6.2): a preview of the

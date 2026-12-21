@@ -336,6 +336,9 @@ pub(crate) fn filter_row(
             // apply otherwise.
             .submit_on_enter(true);
         state.set_value(bar.value, window, cx);
+        // A column's values arrive with the structure, which `mark_columns`
+        // hands to the bar; the bar is built before it has landed.
+        let completions = completions.filter(|_| raw);
         shape_value(&mut state, engine, raw, operator, completions, window, cx);
         state
     });
@@ -358,7 +361,9 @@ pub(crate) fn filter_row(
 /// Dress a bar's value box for the shape the bar has. Raw, it is written in
 /// the engine's own language, highlighted and completed as the query editor
 /// is; a column's bar holds a value to compare against, where a keyword's
-/// colour or a column offered would only be noise.
+/// colour or a column offered would only be noise. `completions` is what the
+/// shape completes from: the schema's raw, a column's values
+/// ([`value_completions`]) otherwise.
 pub(crate) fn shape_value(
     state: &mut EditorState,
     engine: Engine,
@@ -370,7 +375,17 @@ pub(crate) fn shape_value(
 ) {
     state.set_highlighter(value_language(engine, raw), cx);
     state.set_placeholder(value_placeholder(engine, raw, operator), window, cx);
-    state.lsp_mut().completion_provider = completions.filter(|_| raw);
+    state.lsp_mut().completion_provider = completions;
+}
+
+/// What a column's bar completes from: the column's values, where it is an
+/// enum and the operator compares against one of them.
+pub(crate) fn value_completions(
+    operator: Operator,
+    values: &[String],
+) -> Option<Rc<dyn CompletionProvider>> {
+    let provider = crate::completion::ValueCompletions::new(values, operator)?;
+    Some(Rc::new(provider))
 }
 
 /// The grammar a bar's value is highlighted with, `"text"` being none.

@@ -145,6 +145,16 @@ from the input's focus events, which a window the system has not made active
 another type (a date picker) would sit in the same place, keyed off the column
 the same way.
 
+A column's filter bar on an enum column offers the same values through its
+value box's completion popup instead (`completion::ValueCompletions`), because
+that box is already an editor with one: the whole box under `=`, `!=` and the
+substring operators, the item under the caret of an `IN` list (leaving out the
+values it already names, and any value holding a comma, which the list would
+split), and nothing under an order, a range or a pattern. Values go in
+unquoted, as the bar quotes what it holds, so the generated predicate and its
+gate are unchanged. A bar restored with its tab is built before the structure
+lands, and `Workspace::mark_columns` hands it the values then.
+
 ## The Users and roles tab
 
 `users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.

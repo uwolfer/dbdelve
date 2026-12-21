@@ -49388,3 +49388,81 @@ fn an_enum_field_of_the_row_panel_offers_its_values(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+/// A column's filter bar on an enum column completes the column's values:
+/// the whole box under `=`, and the item under the caret of an `IN` list,
+/// leaving out the values the list already names.
+#[gpui::test]
+fn an_enum_columns_filter_bar_completes_its_values(cx: &mut TestAppContext) {
+    use crate::filter::Operator;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood mood);",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(crate::actions::SetFilterColumn {
+            row: 0,
+            column: "mood".into(),
+        });
+        settle(cx);
+        let labels = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext, text: &str| {
+            click_selector(cx, "filter-value");
+            cx.simulate_keystrokes("secondary-a backspace");
+            cx.simulate_input(text);
+            settle(cx);
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            cx.simulate_keystrokes("ctrl-space");
+            settle(cx);
+            let editor = workspace.update(cx, |workspace, _| {
+                workspace
+                    .filter_row_mut(id, 0)
+                    .expect("the bar")
+                    .value
+                    .clone()
+            });
+            let labels: Vec<String> = editor.read_with(cx, |editor, _| {
+                let menu = editor.completion_menu_state();
+                menu.items.iter().map(|item| item.label.clone()).collect()
+            });
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            labels
+        };
+
+        assert_eq!(labels(&workspace, cx, "ha"), ["happy"]);
+        cx.dispatch_action(crate::actions::SetFilterOperator {
+            row: 0,
+            operator: Operator::InList,
+        });
+        settle(cx);
+        assert_eq!(labels(&workspace, cx, "sad, "), ["ok", "happy"]);
+        cx.dispatch_action(crate::actions::SetFilterOperator {
+            row: 0,
+            operator: Operator::Greater,
+        });
+        settle(cx);
+        let editor = workspace.update(cx, |workspace, _| {
+            workspace
+                .filter_row_mut(id, 0)
+                .expect("the bar")
+                .value
+                .clone()
+        });
+        assert!(
+            editor.update(cx, |editor, _| editor
+                .lsp_mut()
+                .completion_provider
+                .is_none()),
+            "an order offers no values"
+        );
+        quit(workspace, cx);
+    });
+}

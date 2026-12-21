@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui_component::input::{CompletionProvider, EditorState};
 
 use super::*;
-use crate::filter::{refusal, shape_value};
+use crate::filter::{refusal, shape_value, value_completions};
 use crate::session::AfterEdits;
 
 impl Workspace {
@@ -283,11 +283,20 @@ impl Workspace {
             filter.operator = Operator::default();
         }
         let (operator, input) = (filter.operator, filter.value.clone());
+        let values = self.filter_values(id, &action.column);
         input.update(cx, |input, cx| {
             if was_raw {
                 input.set_value("", window, cx);
             }
-            shape_value(input, engine, false, operator, None, window, cx);
+            shape_value(
+                input,
+                engine,
+                false,
+                operator,
+                value_completions(operator, &values),
+                window,
+                cx,
+            );
         });
         self.apply_changed_filter(id, before, cx);
         cx.notify();
@@ -345,13 +354,17 @@ impl Workspace {
             return;
         };
         filter.operator = action.operator;
-        let input = filter.value.clone();
+        let (input, column, raw) = (filter.value.clone(), filter.column.clone(), filter.raw);
+        let values = column.map_or_else(Vec::new, |column| self.filter_values(id, &column));
         input.update(cx, |input, cx| {
             input.set_placeholder(
                 value_placeholder(self.engine(), false, action.operator),
                 window,
                 cx,
             );
+            if !raw {
+                input.lsp_mut().completion_provider = value_completions(action.operator, &values);
+            }
         });
         self.apply_changed_filter(id, before, cx);
         cx.notify();
@@ -468,6 +481,30 @@ impl Workspace {
         if let Some(filters) = self.filter_rows_mut(id) {
             filters.push(row);
         }
+    }
+
+    /// The values enum `column` of object tab `id` takes, once its structure
+    /// has loaded; empty for any other column.
+    pub(crate) fn filter_values(&self, id: u64, column: &str) -> Vec<String> {
+        let Some(tab) = self
+            .profile()
+            .and_then(|profile| profile.session.objects.iter().find(|tab| tab.id == id))
+        else {
+            return Vec::new();
+        };
+        let ObjectBody::Relation {
+            structure: StructureState::Loaded(structure),
+            ..
+        } = &tab.body
+        else {
+            return Vec::new();
+        };
+        structure
+            .columns
+            .iter()
+            .find(|candidate| candidate.name == column)
+            .map(|column| column.choices.clone())
+            .unwrap_or_default()
     }
 
     /// What a raw bar on object tab `id` of the active profile completes from.

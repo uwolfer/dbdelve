@@ -37,6 +37,7 @@ use crate::{
         Builtin, BuiltinKind, Catalog, Engine, ForeignKey, Reference, RelationKind, Structure,
         Syntax,
     },
+    filter::Operator,
     fuzzy::{Fuzzy, Query},
     mql::{self, Completing},
     redis_cmd, sql,
@@ -1077,6 +1078,117 @@ impl CompletionProvider for FilterCompletions {
     ) -> Task<Result<CompletionResponse>> {
         let (items, wanted) = self.items(&text.to_string(), offset);
         self.schema.respond(text, items, wanted, cx)
+    }
+}
+
+/// The completion source for a column filter bar on an enum column: the
+/// column's values, and nothing else, since the bar holds a value to compare
+/// against rather than SQL. Written unquoted, as the bar quotes what it
+/// holds itself.
+pub struct ValueCompletions {
+    values: Vec<String>,
+    /// `IN` and `NOT IN`: the box is a comma-separated list, and the item
+    /// under the caret is what is completed.
+    list: bool,
+}
+
+impl ValueCompletions {
+    /// `None` where the operator compares against no one value of the column
+    /// (an order, a range, a pattern), or the column has no values.
+    pub fn new(values: &[String], operator: Operator) -> Option<Self> {
+        let list = match operator {
+            Operator::Equals
+            | Operator::NotEquals
+            | Operator::Contains
+            | Operator::NotContains
+            | Operator::StartsWith
+            | Operator::EndsWith => false,
+            Operator::InList | Operator::NotInList => true,
+            _ => return None,
+        };
+        // A list splits on commas and trims each item, so a value holding a
+        // comma or edged with spaces cannot be one of its items.
+        let values: Vec<String> = values
+            .iter()
+            .filter(|value| !list || (!value.contains(',') && value.trim() == value.as_str()))
+            .cloned()
+            .collect();
+        (!values.is_empty()).then_some(Self { values, list })
+    }
+
+    /// The span of `text` a pick replaces, and the values offered for it, best
+    /// first. In a list, the values its other items already name are left out.
+    fn items(&self, text: &str, offset: usize) -> (Range<usize>, Vec<&str>) {
+        let offset = offset.min(text.len());
+        let (span, taken): (Range<usize>, Vec<&str>) = if self.list {
+            let start = text[..offset].rfind(',').map_or(0, |comma| comma + 1);
+            let end = text[offset..]
+                .find(',')
+                .map_or(text.len(), |comma| offset + comma);
+            let item = &text[start..end];
+            let start = start + (item.len() - item.trim_start().len());
+            let end = (end - (item.len() - item.trim_end().len())).max(start);
+            let taken = text[..start]
+                .split(',')
+                .chain(text[end..].split(','))
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect();
+            (start..end, taken)
+        } else {
+            (0..text.len(), Vec::new())
+        };
+        let query = Query::new(text[span.clone()].trim());
+        let offered = Fuzzy::new()
+            .rank(
+                &query,
+                self.values
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|value| !taken.contains(value)),
+                |value| value,
+                |_| &[],
+            )
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect();
+        (span, offered)
+    }
+}
+
+impl CompletionProvider for ValueCompletions {
+    /// Every keystroke narrows the values, and a comma starts the next item.
+    fn is_completion_trigger(&self, _: usize, _: &str, _: &mut App) -> bool {
+        true
+    }
+
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: CompletionContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        let (span, offered) = self.items(&text.to_string(), offset);
+        let range = lsp_types::Range {
+            start: text.offset_to_position(span.start),
+            end: text.offset_to_position(span.end),
+        };
+        let items = offered
+            .into_iter()
+            .map(|value| CompletionItem {
+                // Explicit, for the reason `SchemaCompletions::respond` gives.
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range,
+                    new_text: value.to_string(),
+                })),
+                label: value.to_string(),
+                kind: Some(CompletionItemKind::ENUM_MEMBER),
+                ..Default::default()
+            })
+            .collect();
+        Task::ready(Ok(CompletionResponse::Array(items)))
     }
 }
 
@@ -2845,5 +2957,37 @@ mod tests {
         let text = "id IN (SELECT id FROM cust";
         let (items, _) = bar.items(text, text.len());
         assert_eq!(items[0].1.written(Engine::Postgres), "customers");
+    }
+
+    fn moods() -> Vec<String> {
+        ["sad", "ok", "happy", "a, b"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn a_value_bar_offers_the_columns_values_over_the_whole_box() {
+        let values = ValueCompletions::new(&moods(), Operator::Equals).unwrap();
+        assert_eq!(
+            values.items("", 0),
+            (0..0, vec!["sad", "ok", "happy", "a, b"])
+        );
+        assert_eq!(values.items("ha", 2), (0..2, vec!["happy"]));
+    }
+
+    #[test]
+    fn a_list_bar_completes_the_item_under_the_caret_and_skips_the_ones_named() {
+        let values = ValueCompletions::new(&moods(), Operator::InList).unwrap();
+        // A value holding a comma cannot be one item of the list.
+        assert_eq!(values.items("", 0), (0..0, vec!["sad", "ok", "happy"]));
+        assert_eq!(values.items("sad, h", 6), (5..6, vec!["happy"]));
+        assert_eq!(values.items("sad, , ok", 5), (5..5, vec!["happy"]));
+        assert_eq!(values.items("s, ok", 1), (0..1, vec!["sad"]));
+    }
+
+    #[test]
+    fn an_order_a_range_or_a_pattern_offers_no_values() {
+        for operator in [Operator::Greater, Operator::Between, Operator::Regex] {
+            assert!(ValueCompletions::new(&moods(), operator).is_none());
+        }
+        assert!(ValueCompletions::new(&[], Operator::Equals).is_none());
     }
 }
