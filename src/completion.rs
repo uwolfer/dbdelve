@@ -253,6 +253,39 @@ const DEFINITION_WORDS: &[&str] = &[
 /// Keywords after which an identifier names a relation.
 const SOURCE_KEYWORDS: &[&str] = &["from", "join", "update", "into", "table"];
 
+/// What can stand right behind a table's name and open the next clause or join,
+/// where `sources` reads an alias. Kept out of `is_keyword`: most of these are
+/// free to be an alias on some engine, whose columns that would lose.
+const CLAUSE_OPENERS: &[&str] = &[
+    "all",
+    "anti",
+    "any",
+    "array",
+    "asof",
+    "default",
+    "fetch",
+    "final",
+    "for",
+    "force",
+    "format",
+    "global",
+    "ignore",
+    "lock",
+    "natural",
+    "pivot",
+    "positional",
+    "prewhere",
+    "qualify",
+    "sample",
+    "semi",
+    "settings",
+    "straight_join",
+    "tablesample",
+    "unpivot",
+    "use",
+    "window",
+];
+
 /// A completion the popup can offer, before it is ranked.
 struct Candidate {
     label: String,
@@ -906,13 +939,16 @@ impl SchemaCompletions {
             .collect::<Vec<_>>();
         levels.extend(scope.map(|(schema, relation)| {
             vec![Source {
+                database: None,
                 schema: Some(schema.clone()),
                 relation: relation.clone(),
                 alias: None,
+                doubtful: false,
             }]
         }));
 
-        for mut level in levels {
+        let mut levels = levels.into_iter();
+        while let Some(mut level) = levels.next() {
             if let Some(qualifier) = &site.qualifier {
                 let is = |name: &str| name.eq_ignore_ascii_case(qualifier);
                 let aliased = |source: &Source| source.alias.as_deref().is_some_and(is);
@@ -921,7 +957,7 @@ impl SchemaCompletions {
                     // Two schemas may each have one of the name.
                     false => level.retain(|source| {
                         // An alias hides the name it stands for.
-                        source.alias.is_none()
+                        (source.alias.is_none() || source.doubtful)
                             && is(&source.relation)
                             && site.schema.as_ref().is_none_or(|schema| {
                                 source
@@ -934,6 +970,15 @@ impl SchemaCompletions {
                 if level.is_empty() {
                     continue;
                 }
+                // Were it an alias, the qualifier would be an outer query's.
+                let outer = |source: &Source| aliased(source) || is(&source.relation);
+                if level
+                    .iter()
+                    .any(|source| source.doubtful && !aliased(source))
+                    && levels.as_slice().iter().flatten().any(outer)
+                {
+                    return None;
+                }
             }
             let mut found: Option<Vec<String>> = None;
             let mut certain = true;
@@ -942,7 +987,14 @@ impl SchemaCompletions {
                     && ctes
                         .iter()
                         .any(|cte| cte.eq_ignore_ascii_case(&source.relation));
-                let keys = match is_cte {
+                // The catalog is one database's, and says nothing of another.
+                let elsewhere = source.database.as_ref().is_some_and(|database| {
+                    self.catalog
+                        .database
+                        .as_ref()
+                        .is_none_or(|own| !own.eq_ignore_ascii_case(database))
+                });
+                let keys = match is_cte || elsewhere {
                     true => Vec::new(),
                     false => self.named(source),
                 };
@@ -1102,8 +1154,10 @@ impl SchemaCompletions {
                 return (ranked, wanted);
             }
         }
+        let mut in_name = false;
         match enclosing(sql, word.start, self.engine) {
             None => {}
+            Some(Enclosing::Name) => in_name = true,
             Some(Enclosing::Silent) => return (Vec::new(), wanted),
             Some(Enclosing::Literal { open }) => {
                 let (literal, values) =
@@ -1135,7 +1189,7 @@ impl SchemaCompletions {
         let breaks = trigger != CompletionTriggerKind::INVOKED
             && word.is_empty()
             && sql[..offset].ends_with(['(', ',']);
-        let mut candidates = match room && !breaks {
+        let mut candidates = match room && !breaks && !in_name {
             true => self.values(sql, word.clone(), scope, &mut wanted),
             false => Vec::new(),
         };
@@ -1885,6 +1939,8 @@ fn qualifier_before(sql: &str, word_start: usize) -> Option<&str> {
 enum Enclosing {
     /// A string literal, and where its quote opens.
     Literal { open: usize },
+    /// A quoted name, in which a name is completed and no value.
+    Name,
     /// A comment, or a string no value is completed in.
     Silent,
 }
@@ -1914,6 +1970,19 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
             b'"' if spec.double_quoted_strings => match literal_end(sql, index, escapes) {
                 Some(end) if end <= at => index = end,
                 _ => return Some(Enclosing::Silent),
+            },
+            b'"' | b'`' => match name_end(sql, index, engine) {
+                Some(end) if end <= at => index = end,
+                // What opens a literal or a comment says this quote is a stray
+                // one, paired with the next name's.
+                Some(_)
+                    if !["'", "--", "/*", "#"]
+                        .iter()
+                        .any(|opener| sql[index..at].contains(opener)) =>
+                {
+                    return Some(Enclosing::Name);
+                }
+                _ => index += 1,
             },
             byte if opens_line_comment(byte, bytes.get(index + 1), engine) => {
                 let end = sql[index..]
@@ -1947,6 +2016,19 @@ fn opens_line_comment(byte: u8, next: Option<&u8>, engine: Engine) -> bool {
         b'#' => engine.spec().sql.hash_comments,
         _ => false,
     }
+}
+
+/// Past the quote that closes the name opened at `open`, in which a `#`, a `--`
+/// or another quote is the name's own. `None` for a stray quote, which must not
+/// take what is behind it for a name: one nothing closes on its line, or one
+/// right behind a word, as in SQL Server's `[5" pipe]`.
+fn name_end(sql: &str, open: usize, engine: Engine) -> Option<usize> {
+    let word = &sql[name_start(&sql[..open])..open];
+    if !word.is_empty() && !is_keyword(word) {
+        return None;
+    }
+    let escapes = engine.spec().sql.identifier_backslash_escapes;
+    literal_end(sql, open, escapes).filter(|end| !sql[open..*end].contains('\n'))
 }
 
 /// Past the quote that closes the literal opened at `open`, or `None` when
@@ -2106,6 +2188,12 @@ fn tokens(sql: &str) -> Vec<&str> {
     }
 
     tokens
+}
+
+fn opens_clause(word: &str) -> bool {
+    CLAUSE_OPENERS
+        .iter()
+        .any(|opener| opener.eq_ignore_ascii_case(word))
 }
 
 fn is_keyword(token: &str) -> bool {
@@ -2437,7 +2525,10 @@ fn scopes(mut head: &str, mut tail: &str) -> Vec<String> {
 
 /// `sql` with each comment blanked and each string literal emptied, so that
 /// the words in one are not read as the statement's own. A literal keeps its
-/// quotes, or `status = 'x' ` would read as still waiting for its value.
+/// quotes, or `status = 'x' ` would read as still waiting for its value. A
+/// quoted name keeps its text but for what the readers of this would take for a
+/// quote or a parenthesis of the statement's, so a column named with one is not
+/// found by it.
 fn code(sql: &str, engine: Engine) -> String {
     let escapes = engine.backslash_escapes();
     let double_quoted = engine.spec().sql.double_quoted_strings;
@@ -2450,6 +2541,17 @@ fn code(sql: &str, engine: Engine) -> String {
                 literal_end(sql, index, escapes).unwrap_or(bytes.len()),
                 "''",
             ),
+            b'"' | b'`' => {
+                if let Some(end) = name_end(sql, index, engine) {
+                    let name = &sql[index + 1..end - 1];
+                    code.push_str(&sql[copied..=index]);
+                    code.push_str(&name.replace(['(', ')', '\'', '"', '`', '\\'], "?"));
+                    (index, copied) = (end, end - 1);
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
             byte if opens_line_comment(byte, bytes.get(index + 1), engine) => (
                 sql[index..]
                     .find('\n')
@@ -2660,9 +2762,13 @@ fn bindings(statement: &str) -> Vec<(String, String)> {
 
 /// A relation a statement reads from or writes to, as it names it.
 struct Source {
+    database: Option<String>,
     schema: Option<String>,
     relation: String,
     alias: Option<String>,
+    /// Whether the alias may be no alias but the word that opens the next
+    /// clause.
+    doubtful: bool,
 }
 
 /// Every relation named after a source keyword, in order.
@@ -2691,21 +2797,20 @@ fn sources(statement: &str) -> Vec<Source> {
         let mut segments = name.rsplit('.');
         let relation = segments.next().unwrap_or(name).to_string();
         let schema = segments.next().map(str::to_string);
+        let database = segments.next().map(str::to_string);
 
-        let alias = if tokens
+        let named = tokens
             .get(index + 2)
-            .is_some_and(|token| token.eq_ignore_ascii_case("as"))
-        {
-            tokens.get(index + 3)
-        } else {
-            tokens.get(index + 2)
-        };
+            .is_some_and(|token| token.eq_ignore_ascii_case("as"));
+        let alias = tokens.get(index + if named { 3 } else { 2 });
         sources.push(Source {
+            database,
             schema,
             relation,
             alias: alias
                 .filter(|alias| !is_keyword(alias))
                 .map(|alias| (*alias).to_string()),
+            doubtful: !named && alias.is_some_and(|alias| opens_clause(alias)),
         });
 
         index += 2;
@@ -3378,6 +3483,107 @@ mod tests {
                    (SELECT 1 FROM orders AS o WHERE orders.status = |)";
         assert_eq!(values(sql), ["'draft'", "'in progress'"]);
         assert!(values("SELECT * FROM orders o WHERE orders.status = |").is_empty());
+        // Any word behind `AS` is one, and where that is in doubt so is the
+        // table.
+        let sql = |inner: &str| {
+            format!(
+                "SELECT * FROM orders AS accounts WHERE EXISTS \
+                 (SELECT 1 FROM accounts {inner} WHERE accounts.status = |)"
+            )
+        };
+        assert_eq!(values(&sql("AS sample")), ["'open'", "'paid'"]);
+        assert!(values(&sql("sample")).is_empty());
+        // What opens the next clause or join is no alias.
+        for (engine, behind) in [
+            (Engine::Postgres, "FOR UPDATE"),
+            (Engine::Postgres, "FETCH FIRST 1 ROW ONLY"),
+            (Engine::Postgres, "WINDOW w AS ()"),
+            (Engine::Postgres, "TABLESAMPLE SYSTEM (1)"),
+            (Engine::Postgres, "NATURAL JOIN orders"),
+            (Engine::MySql, "FORCE INDEX (x)"),
+            (Engine::MySql, "LOCK IN SHARE MODE"),
+            (Engine::DuckDb, "ANTI JOIN orders ON true"),
+            (Engine::ClickHouse, "FINAL"),
+        ] {
+            let sql = format!("SELECT accounts.status = | FROM accounts {behind}");
+            let wanted = ["'draft'", "'in progress'"];
+            assert_eq!(values_on(engine, &sql), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_name_is_read_whole_whatever_it_holds() {
+        for (engine, name) in [
+            (Engine::MySql, "`#`"),
+            (Engine::MySql, "`a\"b`"),
+            (Engine::MySql, "`it's`"),
+            (Engine::MySql, "`a -- b`"),
+            (Engine::MySql, "`a``#`"),
+            (Engine::ClickHouse, r"`a\`#`"),
+            (Engine::ClickHouse, "\"#\""),
+            (Engine::Postgres, "\"it's\""),
+            (Engine::Postgres, "\"a /* b\""),
+            (Engine::Postgres, "\"total (chf\""),
+        ] {
+            let sql = format!("SELECT 1 AS {name} FROM accounts WHERE status = 'dr|'");
+            assert_eq!(values_on(engine, &sql), ["'draft'"], "{sql}");
+            let sql = format!("SELECT 1 AS {name} FROM accounts WHERE sta|");
+            let at = sql.find('|').unwrap();
+            let (items, _) = with_choices(engine).items(&sql.replace('|', ""), at);
+            assert!(items.iter().any(|item| item.1.label == "status"), "{sql}");
+        }
+        let labels = |engine, sql: &str| {
+            let at = sql.find('|').expect("the test must mark the caret");
+            let (items, _) = with_choices(engine).items(&sql.replace('|', ""), at);
+            items
+                .into_iter()
+                .map(|(_, item)| item.label)
+                .collect::<Vec<_>>()
+        };
+        // A name is completed inside one, and no value.
+        let sql = "SELECT count(*) AS \"n (status = |)\" FROM accounts";
+        assert!(labels(Engine::Postgres, sql).is_empty());
+        let sql = "SELECT \"sta|\" FROM accounts";
+        assert!(labels(Engine::Postgres, sql).contains(&"status".to_string()));
+        // A stray quote is none, and hides no literal or comment behind it.
+        for (engine, sql) in [
+            (
+                Engine::MySql,
+                "SELECT ` FROM accounts # old\nWHERE id = 1 # status = 'dr|' `",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT \"id FROM accounts WHERE id = 'acc|' AND \"id\" = 1",
+            ),
+        ] {
+            assert!(labels(engine, sql).is_empty(), "{sql}");
+        }
+        let sql = "SELECT [5\" pipe] FROM accounts WHERE id = '3\"' AND sta|";
+        assert!(labels(Engine::SqlServer, sql).contains(&"status".to_string()));
+    }
+
+    #[test]
+    fn a_table_of_another_database_offers_no_enum_values() {
+        let offered = |own: Option<&str>, sql: &str| {
+            let mut completions = with_choices(Engine::DuckDb);
+            let mut catalog = (*completions.catalog).clone();
+            catalog.database = own.map(str::to_string);
+            completions.catalog = Arc::new(catalog);
+            let at = sql.find('|').expect("the test must mark the caret");
+            let (items, _) = completions.items(&sql.replace('|', ""), at);
+            items.iter().any(|item| item.1.label == "'draft'")
+        };
+        let bare = "SELECT * FROM other.public.accounts WHERE status = |";
+        let aliased = "SELECT * FROM other.public.accounts a WHERE a.status = |";
+        for sql in [bare, aliased] {
+            assert!(!offered(None, sql), "{sql}");
+            assert!(!offered(Some("main"), sql), "{sql}");
+            assert!(offered(Some("other"), sql), "{sql}");
+        }
+        assert!(offered(
+            Some("main"),
+            "SELECT * FROM public.accounts WHERE status = |"
+        ));
     }
 
     #[test]

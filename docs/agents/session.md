@@ -1747,16 +1747,17 @@ them:
   offered: a wrong end takes part of the statement with it.
 - **The column is found as the server finds it** (`scopes`): in the innermost
   query around the caret that has one, and for a raw filter last in the tab's
-  relation. A relation not in the catalog, a CTE or one whose columns have not
-  landed may be the one that has it, and two that have it may not hold the same
-  values; each of those offers nothing. `sources` skips a comma's second
-  relation, a subquery and a quoted name with a space, which is harmless when it
-  only costs a column and not here, so `spelled_out` puts something in the place
-  of each first.
+  relation. A relation not in the catalog, one written with a database that is
+  not `Catalog::database`, a CTE or one whose columns have not landed may be the
+  one that has it, and two that have it may not hold the same values; each of
+  those offers nothing. `sources` skips a comma's second relation, a subquery and
+  a quoted name with a space, which is harmless when it only costs a column and
+  not here, so `spelled_out` puts something in the place of each first.
 - **Literals and comments are read by the engine's rules** (`literal_end`,
   `enclosing`, `code`): its backslash, `"…"` where that is a string, and `#`
-  where that opens a comment. Or on MySQL a `'it\'s'` or a `"it's"` earlier in
-  the statement turns the rest of it inside out.
+  where that opens a comment, with a quoted name read whole. Or on MySQL a
+  `'it\'s'` or a `"it's"` earlier in the statement turns the rest of it inside
+  out.
 - **What is typed inside a literal is matched as it stands** (`Query::literal`).
   The palette's `$`, `!`, `^` and `'` are characters of a value there, and read
   as operators they hide the value being typed.
