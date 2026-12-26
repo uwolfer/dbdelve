@@ -1753,8 +1753,10 @@ them:
   relation, a subquery and a quoted name with a space, which is harmless when it
   only costs a column and not here, so `spelled_out` puts something in the place
   of each first.
-- **Literals are read with the engine's backslash** (`literal_end`), or on MySQL
-  a `'it\'s'` earlier in the statement turns the rest of it inside out.
+- **Literals and comments are read by the engine's rules** (`literal_end`,
+  `enclosing`, `code`): its backslash, `"…"` where that is a string, and `#`
+  where that opens a comment. Or on MySQL a `'it\'s'` or a `"it's"` earlier in
+  the statement turns the rest of it inside out.
 - **What is typed inside a literal is matched as it stands** (`Query::literal`).
   The palette's `$`, `!`, `^` and `'` are characters of a value there, and read
   as operators they hide the value being typed.

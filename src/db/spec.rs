@@ -584,6 +584,8 @@ pub struct SqlSpec {
     /// and MariaDB's default `sql_mode`. Not read off `identifier_quote`:
     /// ClickHouse quotes with backticks and still reads `"x"` as a name.
     pub double_quoted_strings: bool,
+    /// Whether `#` opens a comment that runs to the end of its line.
+    pub hash_comments: bool,
     /// What completion offers beside the catalog: the functions and value
     /// expressions the dialect has built in.
     pub builtins: &'static [Builtin],
@@ -644,6 +646,7 @@ impl SqlSpec {
         null_terms: false,
         drafts: false,
         double_quoted_strings: false,
+        hash_comments: false,
         builtins: &[],
     };
 
@@ -1461,6 +1464,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
+        hash_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         // Unless `NO_BACKSLASH_ESCAPES` is set, which is not dbdelve's to know
         // or to set.
@@ -1574,6 +1578,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
+        hash_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
         // Refused even into a `timestamp`, which MariaDB reads in the
@@ -2418,6 +2423,7 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
         backslash_escapes: true,
         // Quoted identifiers read backslash escapes as strings do.
         identifier_backslash_escapes: true,
+        hash_comments: true,
         literal_offsets: false,
         paging: Paging::LimitOffsetByKey,
         generated_defaults: &[

@@ -920,7 +920,9 @@ impl SchemaCompletions {
                     true => level.retain(aliased),
                     // Two schemas may each have one of the name.
                     false => level.retain(|source| {
-                        is(&source.relation)
+                        // An alias hides the name it stands for.
+                        source.alias.is_none()
+                            && is(&source.relation)
                             && site.schema.as_ref().is_none_or(|schema| {
                                 source
                                     .schema
@@ -1100,9 +1102,9 @@ impl SchemaCompletions {
                 return (ranked, wanted);
             }
         }
-        match enclosing(sql, word.start, self.engine.backslash_escapes()) {
+        match enclosing(sql, word.start, self.engine) {
             None => {}
-            Some(Enclosing::Comment) => return (Vec::new(), wanted),
+            Some(Enclosing::Silent) => return (Vec::new(), wanted),
             Some(Enclosing::Literal { open }) => {
                 let (literal, values) =
                     self.values_in_literal(sql, open, offset, scope, &mut wanted);
@@ -1882,10 +1884,9 @@ fn qualifier_before(sql: &str, word_start: usize) -> Option<&str> {
 #[derive(Debug, PartialEq, Eq)]
 enum Enclosing {
     /// A string literal, and where its quote opens.
-    Literal {
-        open: usize,
-    },
-    Comment,
+    Literal { open: usize },
+    /// A comment, or a string no value is completed in.
+    Silent,
 }
 
 /// The string literal or comment `at` falls inside, if it does.
@@ -1894,13 +1895,12 @@ enum Enclosing {
 /// a wrong completion does real damage: accepting a row inside a literal
 /// rewrites data rather than a query.
 ///
-/// ponytail: `'` for strings, `--` and the block form for comments, and
-/// nothing else. Double quotes are deliberately absent -- Postgres reads them
-/// as a quoted identifier, where completing is exactly right, and MySQL reads
-/// them as a string, where it is not. Dollar-quoted bodies are absent for a
-/// smaller reason: the text inside one is SQL too. Read
-/// `SqlSpec::double_quoted_strings` here if a MySQL user is ever bitten.
-fn enclosing(sql: &str, at: usize, escapes: bool) -> Option<Enclosing> {
+/// Double quotes count only where the engine reads a string in them: elsewhere
+/// they hold a name, where completing is exactly right. Dollar-quoted bodies
+/// are absent because the text inside one is SQL too.
+fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
+    let escapes = engine.backslash_escapes();
+    let spec = &engine.spec().sql;
     let bytes = sql.as_bytes();
     let at = at.min(bytes.len());
     let mut index = 0;
@@ -1911,12 +1911,16 @@ fn enclosing(sql: &str, at: usize, escapes: bool) -> Option<Enclosing> {
                 Some(end) if end <= at => index = end,
                 _ => return Some(Enclosing::Literal { open: index }),
             },
-            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+            b'"' if spec.double_quoted_strings => match literal_end(sql, index, escapes) {
+                Some(end) if end <= at => index = end,
+                _ => return Some(Enclosing::Silent),
+            },
+            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => {
                 let end = sql[index..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| index + offset);
                 if at <= end {
-                    return Some(Enclosing::Comment);
+                    return Some(Enclosing::Silent);
                 }
                 index = end + 1;
             }
@@ -1925,7 +1929,7 @@ fn enclosing(sql: &str, at: usize, escapes: bool) -> Option<Enclosing> {
                     .find("*/")
                     .map_or(bytes.len(), |offset| index + 2 + offset + 2);
                 if at < end {
-                    return Some(Enclosing::Comment);
+                    return Some(Enclosing::Silent);
                 }
                 index = end;
             }
@@ -1934,6 +1938,15 @@ fn enclosing(sql: &str, at: usize, escapes: bool) -> Option<Enclosing> {
     }
 
     None
+}
+
+/// Whether `byte`, with `next` behind it, opens a comment to the line's end.
+fn opens_line_comment(byte: u8, next: Option<&u8>, engine: Engine) -> bool {
+    match byte {
+        b'-' => next == Some(&b'-'),
+        b'#' => engine.spec().sql.hash_comments,
+        _ => false,
+    }
 }
 
 /// Past the quote that closes the literal opened at `open`, or `None` when
@@ -1961,7 +1974,7 @@ fn literal_end(sql: &str, open: usize, escapes: bool) -> Option<usize> {
 /// follows it could not follow a literal, as in `IN ('dr'open')`, and for the
 /// closing one when no more than the rest of a word stands before it. In
 /// between there is no telling, nor where a keyword stands right behind the
-/// quote (`'in progress'AND`), which an opening one's text looks like.
+/// quote (`'dr 'AND`), or nothing before it calls for a literal.
 /// A literal nothing closes ends with the word the caret is in, unless a quote
 /// is next, which would double the one that closes the value.
 fn literal_extent(sql: &str, open: usize, offset: usize, escapes: bool) -> (usize, bool) {
@@ -1977,9 +1990,15 @@ fn literal_extent(sql: &str, open: usize, offset: usize, escapes: bool) -> (usiz
     match sql[end..].chars().next().is_none_or(follows) {
         true => (end, end == offset + word + 1),
         false => {
-            let opens = |c: char| c.is_whitespace() || "(,[=<>|+-*/%:".contains(c);
             let (word_end, sure) = unclosed;
-            (word_end, sure && sql[..end - 1].ends_with(opens))
+            let before = sql[word_end..end - 1].trim_end();
+            let calls = before.ends_with(|c: char| "(,[=<>|+-*/%:".contains(c))
+                || is_keyword(&before[name_start(before)..]);
+            let behind = &sql[end..];
+            let next = behind
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(behind.len());
+            (word_end, sure && calls && !is_keyword(&behind[..next]))
         }
     }
 }
@@ -2431,7 +2450,7 @@ fn code(sql: &str, engine: Engine) -> String {
                 literal_end(sql, index, escapes).unwrap_or(bytes.len()),
                 "''",
             ),
-            b'-' if bytes.get(index + 1) == Some(&b'-') => (
+            byte if opens_line_comment(byte, bytes.get(index + 1), engine) => (
                 sql[index..]
                     .find('\n')
                     .map_or(bytes.len(), |offset| index + offset),
@@ -3337,10 +3356,28 @@ mod tests {
         let sql = "SELECT * FROM accounts WHERE id IN \
                    (SELECT account_id FROM orders WHERE note = \")\" AND status = |)";
         assert_eq!(values_on(Engine::MySql, sql), ["'open'", "'paid'"]);
+        for (sql, offered) in [
+            ("WHERE note = \"it's\" AND status = 'dr|'", true),
+            ("WHERE note = \"it's status = 'dr|'", false),
+            ("# old status = 'dr|'", false),
+            ("# it's old\nWHERE status = 'dr|'", true),
+        ] {
+            let sql = format!("SELECT * FROM accounts {sql}");
+            let wanted: &[&str] = if offered { &["'draft'"] } else { &[] };
+            assert_eq!(values_on(Engine::MySql, &sql), wanted, "{sql}");
+        }
         // A name on Postgres, and there no string.
         let sql = "SELECT * FROM accounts WHERE \"status\" = |";
         assert!(values_on(Engine::MySql, sql).is_empty());
         assert_eq!(values(sql), ["'draft'", "'in progress'"]);
+    }
+
+    #[test]
+    fn an_alias_hides_the_name_of_its_table_from_an_enum_columns_qualifier() {
+        let sql = "SELECT * FROM accounts AS orders WHERE EXISTS \
+                   (SELECT 1 FROM orders AS o WHERE orders.status = |)";
+        assert_eq!(values(sql), ["'draft'", "'in progress'"]);
+        assert!(values("SELECT * FROM orders o WHERE orders.status = |").is_empty());
     }
 
     #[test]
@@ -3393,6 +3430,8 @@ mod tests {
             // A keyword right behind the closing quote.
             "status = 'in| progress'AND id = 1",
             "status = 'in| progress!'OR id = 1",
+            "status = 'dr| 'AND id = 1",
+            "status = 'dr| - 'AND id = 1",
             // The next one's opening quote, right behind the caret.
             "status IN ('|'draft')",
             "status IN ('dr|'draft', 'x')",
