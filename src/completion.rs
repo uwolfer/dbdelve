@@ -399,6 +399,8 @@ pub struct SchemaCompletions {
     engine: Engine,
     catalog: Arc<Catalog>,
     columns: ColumnCache,
+    /// The database `columns` are of, where that is not the catalog's.
+    other: Option<String>,
     qualify: bool,
     /// Whether a relation completed after `FROM` or `JOIN` is given an alias,
     /// and one after `JOIN` the condition its foreign keys imply.
@@ -426,6 +428,7 @@ impl SchemaCompletions {
             engine,
             catalog,
             columns,
+            other: None,
             qualify,
             alias,
             workspace: Some(workspace),
@@ -433,12 +436,13 @@ impl SchemaCompletions {
         }
     }
 
-    /// This source over the columns of another database.
-    pub fn over(&self, columns: ColumnCache) -> Self {
+    /// This source over the columns of `database`, another one.
+    pub fn over(&self, database: &str, columns: ColumnCache) -> Self {
         Self {
             engine: self.engine,
             catalog: self.catalog.clone(),
             columns,
+            other: Some(database.to_string()),
             qualify: self.qualify,
             alias: self.alias,
             workspace: self.workspace.clone(),
@@ -987,11 +991,11 @@ impl SchemaCompletions {
                     && ctes
                         .iter()
                         .any(|cte| cte.eq_ignore_ascii_case(&source.relation));
-                // The catalog is one database's, and says nothing of another.
+                // The columns are one database's, and say nothing of another's.
                 let elsewhere = source.database.as_ref().is_some_and(|database| {
-                    self.catalog
-                        .database
+                    self.other
                         .as_ref()
+                        .or(self.catalog.database.as_ref())
                         .is_none_or(|own| !own.eq_ignore_ascii_case(database))
                 });
                 let keys = match is_cte || elsewhere {
@@ -1189,7 +1193,7 @@ impl SchemaCompletions {
         let breaks = trigger != CompletionTriggerKind::INVOKED
             && word.is_empty()
             && sql[..offset].ends_with(['(', ',']);
-        let mut candidates = match room && !breaks && !in_name {
+        let values = match room && !breaks && !in_name {
             true => self.values(sql, word.clone(), scope, &mut wanted),
             false => Vec::new(),
         };
@@ -1201,7 +1205,7 @@ impl SchemaCompletions {
         // whole catalog on every space would put a popup over the buffer for
         // most of the time anyone is writing in it. A column's values are few,
         // and wanted before the first letter of one is.
-        if prefix.is_empty() && qualifier.is_none() && candidates.is_empty() {
+        if prefix.is_empty() && qualifier.is_none() && values.is_empty() {
             return (Vec::new(), wanted);
         }
 
@@ -1216,15 +1220,16 @@ impl SchemaCompletions {
             tail: &sql[offset..statement.end.max(offset)],
         };
 
-        candidates.extend(self.candidates(&around, qualifier, scope, &mut wanted));
-        let ranked = rank(
-            candidates,
-            &Query::new(prefix),
-            &mut self.fuzzy.borrow_mut(),
-        )
-        .into_iter()
-        .map(|candidate| (word.clone(), candidate))
-        .collect();
+        let candidates = self.candidates(&around, qualifier, scope, &mut wanted);
+        let fuzzy = &mut self.fuzzy.borrow_mut();
+        // The values lead, matched as they stand like those inside a literal.
+        let mut ranked = rank(values, &Query::literal(prefix), fuzzy);
+        ranked.extend(rank(candidates, &Query::new(prefix), fuzzy));
+        ranked.truncate(MAX_ITEMS);
+        let ranked = ranked
+            .into_iter()
+            .map(|candidate| (word.clone(), candidate))
+            .collect();
         (ranked, wanted)
     }
 }
@@ -2847,6 +2852,7 @@ mod tests {
             engine: Engine::Postgres,
             catalog: Arc::new(catalog),
             columns: Rc::new(RefCell::new(held)),
+            other: None,
             qualify: false,
             alias: false,
             workspace: None,
@@ -3512,6 +3518,17 @@ mod tests {
     }
 
     #[test]
+    fn an_enum_value_typed_without_its_quote_is_matched_as_it_stands() {
+        let sql = "SELECT * FROM orders WHERE mark = US$|";
+        assert_eq!(values(sql), ["'US$'"]);
+        // The value still leads what else matches.
+        let sql = "SELECT * FROM accounts WHERE status = in";
+        let (items, _) = with_choices(Engine::Postgres).items(sql, sql.len());
+        assert_eq!(items[0].1.label, "'in progress'");
+        assert!(items.len() > 1);
+    }
+
+    #[test]
     fn a_quoted_name_is_read_whole_whatever_it_holds() {
         for (engine, name) in [
             (Engine::MySql, "`#`"),
@@ -3584,6 +3601,23 @@ mod tests {
             Some("main"),
             "SELECT * FROM public.accounts WHERE status = |"
         ));
+        // A raw filter on another database's table reads that one's columns.
+        let mut own = with_choices(Engine::DuckDb);
+        let mut catalog = (*own.catalog).clone();
+        catalog.database = Some("main".to_string());
+        own.catalog = Arc::new(catalog);
+        let other = own.over("other", own.columns.clone());
+        for (completions, database, wanted) in [
+            (&own, "main", true),
+            (&own, "other", false),
+            (&other, "main", false),
+            (&other, "other", true),
+        ] {
+            let sql = format!("SELECT * FROM {database}.public.accounts WHERE status = ");
+            let (items, _) = completions.items(&sql, sql.len());
+            let offered = items.iter().any(|item| item.1.label == "'draft'");
+            assert_eq!(offered, wanted, "{sql}");
+        }
     }
 
     #[test]

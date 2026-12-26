@@ -1748,7 +1748,7 @@ them:
 - **The column is found as the server finds it** (`scopes`): in the innermost
   query around the caret that has one, and for a raw filter last in the tab's
   relation. A relation not in the catalog, one written with a database that is
-  not `Catalog::database`, a CTE or one whose columns have not landed may be the
+  not the columns' own, a CTE or one whose columns have not landed may be the
   one that has it, and two that have it may not hold the same values; each of
   those offers nothing. `sources` skips a comma's second relation, a subquery and
   a quoted name with a space, which is harmless when it only costs a column and

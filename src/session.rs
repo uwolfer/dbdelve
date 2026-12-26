@@ -2010,7 +2010,7 @@ impl Session {
     ) -> Option<Rc<dyn CompletionProvider>> {
         let own = self.completions.clone()?;
         let completions = match database {
-            Some(_) => Rc::new(own.over(self.completion_columns.of(database))),
+            Some(name) => Rc::new(own.over(name, self.completion_columns.of(database))),
             None => own,
         };
         let provider = completion::FilterCompletions::new(
